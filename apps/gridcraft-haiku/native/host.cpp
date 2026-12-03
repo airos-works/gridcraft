@@ -30,7 +30,9 @@
 #include <Locale.h>
 #include <LocaleRoster.h>
 #include <Message.h>
+#include <MessageRunner.h>
 #include <Messenger.h>
+#include <MobileKit.h>
 #include <Mime.h>
 #include <Node.h>
 #include <Path.h>
@@ -49,6 +51,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -107,9 +110,19 @@ enum {
 	GC_MOVED = 16,
 	GC_MINIMIZED = 17,
 	GC_COLORS = 18,
+	// air/OS Mobile's presentation came or went (x: 1 mobile).
+	GC_MOBILE_VIEW = 20,
+	// An action sheet's choice: id the sheet, x the choice's index.
+	GC_SHEET_ANSWER = 21,
 };
 
 static const uint32 kDialogAnswer = 'wcDA';
+// An action sheet's choice (gc_host_action_sheet), sent to the window.
+static const uint32 kSheetChoice = 'gcSC';
+// The interface has (or no longer has) a text field being typed in.
+static const uint32 kTextFocus = 'gcTF';
+// Opens an action sheet (gc_host_action_sheet) once the keyboard is down.
+static const uint32 kOpenSheet = 'gcOS';
 static const char* kDialogField = "gc:dialog";
 
 
@@ -292,6 +305,7 @@ public:
 			message->FindInt32("buttons", &event.buttons);
 			message->FindInt32("clicks", &event.clicks);
 		}
+		fButtons = event.buttons;
 		Push(event);
 	}
 
@@ -303,8 +317,12 @@ public:
 		BMessage* message = Window()->CurrentMessage();
 		if (message != NULL)
 			message->FindInt32("buttons", &event.buttons);
+		fButtons = event.buttons;
 		Push(event);
 	}
+
+	// The buttons down, as the last press or release said.
+	int32 Buttons() const { return fButtons; }
 
 	virtual void MouseMoved(BPoint where, uint32 transit,
 		const BMessage* dragMessage)
@@ -372,9 +390,32 @@ public:
 		switch (message->what) {
 			case B_MOUSE_WHEEL_CHANGED:
 			{
+				// A wheel's whole steps, or a scroll gesture (air/OS: a
+				// touchpad, or a finger on a touch screen): the distance in
+				// pixels when it says (repeat 2), else its unrounded steps
+				// (repeat 1), and the gesture's phase in clicks (1 began, 2
+				// changed, 3 ended).
 				GcEvent event = MakeEvent(GC_WHEEL);
-				message->FindFloat("be:wheel_delta_x", &event.dx);
-				message->FindFloat("be:wheel_delta_y", &event.dy);
+				float dx, dy;
+				int32 phase;
+				if (message->FindInt32("be:wheel_phase", &phase) == B_OK
+					&& message->FindFloat("be:wheel_pixel_delta_x", &dx) == B_OK
+					&& message->FindFloat("be:wheel_pixel_delta_y", &dy) == B_OK) {
+					event.dx = dx;
+					event.dy = dy;
+					event.clicks = phase;
+					event.repeat = 2;
+				} else if (message->FindInt32("be:wheel_phase", &phase) == B_OK
+					&& message->FindFloat("be:wheel_precise_delta_x", &dx) == B_OK
+					&& message->FindFloat("be:wheel_precise_delta_y", &dy) == B_OK) {
+					event.dx = dx;
+					event.dy = dy;
+					event.clicks = phase;
+					event.repeat = 1;
+				} else {
+					message->FindFloat("be:wheel_delta_x", &event.dx);
+					message->FindFloat("be:wheel_delta_y", &event.dy);
+				}
 				Push(event);
 				break;
 			}
@@ -484,6 +525,7 @@ public:
 private:
 	BBitmap* fBitmap;
 	float fScale;
+	int32 fButtons = 0;
 };
 
 
@@ -517,6 +559,11 @@ public:
 		RemoveShortcut('A', B_COMMAND_KEY);
 	}
 
+	virtual ~GcWindow()
+	{
+		delete fPendingSheet;
+	}
+
 	virtual bool QuitRequested()
 	{
 		if (sAllowQuit)
@@ -545,10 +592,32 @@ public:
 			}
 		}
 		BWindow::DispatchMessage(message, handler);
+		// A keyboard a tap asked for comes up once the finger has lifted
+		// (see _UpdateTextFocus).
+		if (message->what == B_MOUSE_UP && fTextDeferred)
+			_UpdateTextFocus();
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		BDirectWindow::FrameResized(width, height);
+		// The keyboard went down for an action sheet: open it now that the
+		// window has its height back.
+		if (fPendingSheet != NULL && height > fPendingHeight + 1) {
+			BMessage open(kOpenSheet);
+			open.AddBool("pending", true);
+			PostMessage(&open);
+		}
 	}
 
 	virtual void WindowActivated(bool active)
 	{
+		// An action sheet closed (it is modal to the window): a field being
+		// typed in gets its keyboard back.
+		if (active && fSheetState == kSheetOpen) {
+			fSheetState = kSheetNone;
+			_UpdateTextFocus();
+		}
 		GcEvent event = MakeEvent(GC_FOCUS);
 		event.x = active ? 1 : 0;
 		Push(event);
@@ -584,12 +653,110 @@ public:
 				sMonitorValid = false;
 				Push(MakeEvent(GC_COLORS));
 				break;
+			case BMobileKit::B_MOBILE_VIEW_CHANGED:
+				SetMobileView(message->GetBool("mobile", false));
+				break;
+			case kSheetChoice:
+			{
+				GcEvent event = MakeEvent(GC_SHEET_ANSWER);
+				event.id = message->GetInt32("gc:sheet", 0);
+				event.x = message->GetInt32("index", -1);
+				Push(event);
+				break;
+			}
+			case kTextFocus:
+				fTextWanted = message->GetBool("text", false) ? 1 : 0;
+				_UpdateTextFocus();
+				break;
+			case kOpenSheet:
+				if (!message->GetBool("pending", false))
+					_OpenSheet(message);
+				else if (fPendingSheet != NULL) {
+					// The window grew, or the keyboard took too long.
+					BMessage* sheet = fPendingSheet;
+					fPendingSheet = NULL;
+					_OpenSheet(sheet);
+					delete sheet;
+				}
+				break;
 			default:
 				BWindow::MessageReceived(message);
 		}
 	}
 
 	GcView* View() const { return fView; }
+
+	// air/OS Mobile's presentation (Mobile Kit): the shell fits the window
+	// between its panels, so the desktop's size limits and flags go while it
+	// is mobile and come back after. The interface switches its layout on
+	// GC_MOBILE_VIEW. Called with the window locked (its looper, or the
+	// constructor's lock in PrepareWindow); repeats are harmless.
+	void SetMobileView(bool mobile)
+	{
+		if (mobile != fMobile) {
+			fMobile = mobile;
+			if (mobile) {
+				GetSizeLimits(&fDesktopLimits[0], &fDesktopLimits[1],
+					&fDesktopLimits[2], &fDesktopLimits[3]);
+				fDesktopFlags = Flags();
+				SetSizeLimits(0, 32768, 0, 32768);
+				SetFlags(Flags() & ~(B_NOT_RESIZABLE | B_NOT_ZOOMABLE));
+			} else {
+				SetFlags(fDesktopFlags);
+				SetSizeLimits(fDesktopLimits[0], fDesktopLimits[1],
+					fDesktopLimits[2], fDesktopLimits[3]);
+			}
+			_UpdateTextFocus();
+		}
+		GcEvent event = MakeEvent(GC_MOBILE_VIEW);
+		event.x = mobile ? 1 : 0;
+		Push(event);
+	}
+
+	bool IsMobile() const { return fMobile; }
+
+	// The desktop minimum size a window command asks for while mobile: it
+	// applies when the window is back on the desktop.
+	void SetDesktopMinimum(float width, float height)
+	{
+		fDesktopLimits[0] = width - 1;
+		fDesktopLimits[2] = height - 1;
+	}
+
+	// Tells the window (from any thread) whether the interface has a field
+	// being typed in, which brings air/OS Mobile's keyboard up or puts it
+	// away.
+	void PostTextWanted(bool wanted)
+	{
+		int32 value = wanted ? 1 : 0;
+		if (fTextPosted.exchange(value) == value)
+			return;
+		BMessage message(kTextFocus);
+		message.AddBool("text", wanted);
+		PostMessage(&message);
+	}
+
+	// Shows an action sheet over the window (with it locked). The sheet
+	// takes the window's frame when it opens, so an on-screen keyboard is
+	// put away first and the sheet opens once the shell has given the window
+	// its height back (FrameResized), or after a second at the latest.
+	void ShowSheet(BMessage* sheet)
+	{
+		bool keyboard = fMobile
+			&& (fView->Flags() & B_INPUT_METHOD_AWARE) != 0;
+		fSheetState = kSheetComing;
+		_UpdateTextFocus();
+		if (!keyboard) {
+			PostMessage(sheet);
+			return;
+		}
+		delete fPendingSheet;
+		fPendingSheet = new BMessage(*sheet);
+		fPendingHeight = Bounds().Height();
+		BMessage open(kOpenSheet);
+		open.AddBool("pending", true);
+		BMessageRunner::StartSending(BMessenger(this), &open, 1000000, 1);
+	}
 
 	// BDirectWindow's Zoom(BPoint, float, float) hides BWindow's Zoom().
 	using BWindow::Zoom;
@@ -633,7 +800,65 @@ public:
 	}
 
 private:
+	void _OpenSheet(BMessage* message)
+	{
+		fSheetState = kSheetOpen;
+		BMobileKit::ActionSheet* sheet = new BMobileKit::ActionSheet(this,
+			message->GetString("title", ""));
+		int32 id = message->GetInt32("id", 0);
+		int32 destructive = message->GetInt32("destructive", -1);
+		const char* label;
+		for (int32 i = 0; message->FindString("item", i, &label) == B_OK;
+				i++) {
+			BMessage choice(kSheetChoice);
+			choice.AddInt32("gc:sheet", id);
+			choice.AddInt32("index", i);
+			sheet->AddAction(label, choice, i == destructive
+				? BMobileKit::B_ACTION_DESTRUCTIVE
+				: BMobileKit::B_ACTION_DEFAULT);
+		}
+		sheet->Open();
+	}
+
+	// The shell's keyboard follows the focus view's B_INPUT_METHOD_AWARE
+	// flag (input_server hears of it when the focus changes). On the desktop
+	// the canvas keeps its flags; while mobile it takes input methods only
+	// when the interface has a field being typed in, so the keyboard doesn't
+	// cover the sheet while cells are only being looked at.
+	void _UpdateTextFocus()
+	{
+		bool aware = fMobile && fTextWanted == 1
+			&& fSheetState == kSheetNone;
+		// A tap that started typing is still down: the keyboard would
+		// shrink the window under the finger. It comes up on the release.
+		fTextDeferred = aware && fView->Buttons() != 0;
+		if (fTextDeferred)
+			return;
+		uint32 flags = fView->Flags();
+		if (aware == ((flags & B_INPUT_METHOD_AWARE) != 0))
+			return;
+		fView->SetFlags(aware ? flags | B_INPUT_METHOD_AWARE
+			: flags & ~B_INPUT_METHOD_AWARE);
+		if (fView->IsFocus()) {
+			fView->MakeFocus(false);
+			fView->MakeFocus(true);
+		}
+	}
+
 	GcView* fView;
+
+	bool fMobile = false;
+	float fDesktopLimits[4] = { 0, 32768, 0, 32768 };
+	uint32 fDesktopFlags = 0;
+	int32 fTextWanted = 0;
+	std::atomic<int32> fTextPosted{-1};
+	bool fTextDeferred = false;
+	// An action sheet is on its way or open: no keyboard under it.
+	enum { kSheetNone, kSheetComing, kSheetOpen };
+	int32 fSheetState = kSheetNone;
+	// An action sheet waiting for the keyboard to go down (ShowSheet).
+	BMessage* fPendingSheet = NULL;
+	float fPendingHeight = 0;
 };
 
 
@@ -871,6 +1096,12 @@ gc_host_open_window(const char* title, float x, float y, float width,
 	}
 	if (zoomed)
 		sWindow->Zoom();
+	// The window takes air/OS Mobile's touch presentation while the shell
+	// runs (Mobile Kit); it fits the window between its panels.
+	GcWindow* window = sWindow;
+	BMobileKit::PrepareWindow(window, [window](bool mobile) {
+		window->SetMobileView(mobile);
+	});
 	sWindow->Show();
 	return 0;
 }
@@ -1048,6 +1279,14 @@ gc_host_window_command(int32_t command, float a, float b)
 {
 	if (sWindow == NULL || !sWindow->Lock())
 		return;
+	// air/OS Mobile places the window: moves, sizes and zooms wait for the
+	// desktop, and so does a new minimum size.
+	if (sWindow->IsMobile() && command != 3 && command != 5) {
+		if (command == 6)
+			sWindow->SetDesktopMinimum(a, b);
+		sWindow->Unlock();
+		return;
+	}
 	switch (command) {
 		case 1:
 		{
@@ -1383,6 +1622,82 @@ gc_host_alert(const char* title, const char* text)
 	BAlert* alert = new BAlert(title, text, "OK", NULL, NULL,
 		B_WIDTH_AS_USUAL, B_STOP_ALERT);
 	alert->Go();
+}
+
+
+// Whether the interface has a field being typed in (air/OS Mobile's keyboard
+// follows it).
+void
+gc_host_text_wanted(int32_t wanted)
+{
+	if (sWindow != NULL)
+		sWindow->PostTextWanted(wanted != 0);
+}
+
+
+// The touch target size (Mobile Kit's TargetSize(), layout pixels) and the
+// material colours of the current skin: 23 RGBA quadruples in the order of
+// `Skin` in crates/ui-egui/src/touch/metal.rs. Returns 1 for graphite.
+int32_t
+gc_host_mobile_metrics(float* target, uint8_t* colors, int32_t count)
+{
+	*target = BMobileKit::TargetSize();
+	const BMobileKit::Skin& skin = BMobileKit::CurrentSkin();
+	const rgb_color list[] = {
+		skin.barTop, skin.barBottom, skin.barHighlight, skin.barEdge,
+		skin.controlTop, skin.controlBottom, skin.controlBorder,
+		skin.controlText, skin.controlEmboss, skin.pressedTop,
+		skin.pressedBottom, skin.selectedTop, skin.selectedBottom,
+		skin.selectedText, skin.selectedEmboss, skin.fieldBackground,
+		skin.fieldBorder, skin.fieldText, skin.fieldPlaceholder, skin.pageTop,
+		skin.pageBottom, skin.pageText, skin.pageSecondary
+	};
+	int32 n = std::min<int32>(count, sizeof(list) / sizeof(list[0]));
+	for (int32 i = 0; i < n; i++) {
+		colors[i * 4] = list[i].red;
+		colors[i * 4 + 1] = list[i].green;
+		colors[i * 4 + 2] = list[i].blue;
+		colors[i * 4 + 3] = list[i].alpha;
+	}
+	return BMobileKit::IsDarkSkin() ? 1 : 0;
+}
+
+
+// Shows a Mobile Kit action sheet over the window: its title and the
+// choices, one per line (`destructive` red, -1 none). A tapped choice comes
+// back as GC_SHEET_ANSWER with `id`; Cancel sends nothing.
+void
+gc_host_action_sheet(int32_t id, const char* title, const char* items,
+	int32_t destructive)
+{
+	if (sWindow == NULL || !sWindow->Lock())
+		return;
+	BMessage sheet(kOpenSheet);
+	sheet.AddInt32("id", id);
+	sheet.AddString("title", title);
+	sheet.AddInt32("destructive", destructive);
+	std::string all(items);
+	size_t start = 0;
+	while (start <= all.size()) {
+		size_t end = all.find('\n', start);
+		if (end == std::string::npos)
+			end = all.size();
+		sheet.AddString("item", all.substr(start, end - start).c_str());
+		start = end + 1;
+	}
+	sWindow->ShowSheet(&sheet);
+	sWindow->Unlock();
+}
+
+
+// A Mobile Kit toast over the window.
+void
+gc_host_toast(const char* text)
+{
+	if (sWindow == NULL || !sWindow->Lock())
+		return;
+	BMobileKit::ShowToast(sWindow, text, BMobileKit::B_GLYPH_CHECK);
+	sWindow->Unlock();
 }
 
 

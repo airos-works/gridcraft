@@ -8,6 +8,10 @@ resource app_signature "application/x-vnd.storytold-GridCraft";
 // the other desktops; files opened while it runs arrive as B_REFS_RECEIVED.
 resource app_flags B_MULTIPLE_LAUNCH;
 
+// Mobile Kit: the window has a touch layout, which air/OS Mobile (MobileShell)
+// switches to; the shell lists GridCraft and fits its window.
+resource(1, "Mobile Kit") #'MOBV' $"01";
+
 resource app_version {
 	major = 0,
 	middle = 16,

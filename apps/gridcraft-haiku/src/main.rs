@@ -255,6 +255,7 @@ OPTIONS:
                 return;
             }
         };
+        shell.connect_touch();
         shell.run();
         shell.finish();
     }

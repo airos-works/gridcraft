@@ -52,6 +52,7 @@ pub mod selection_glide;
 pub mod tabs;
 pub mod text_box;
 pub mod theme;
+pub mod touch;
 #[cfg(not(target_arch = "wasm32"))]
 mod updates_ui;
 pub mod widgets;
@@ -320,6 +321,8 @@ pub struct SheetApp {
     /// The update check, the startup prompt and a running self-update (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
     updates_rt: updates_ui::Runtime,
+    /// The touch layout (air/OS Mobile and other touch hosts), when the host turns it on.
+    pub touch: touch::Touch,
 }
 
 /// Strips the engine's error prefixes for message boxes.

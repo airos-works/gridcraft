@@ -85,6 +85,7 @@ impl SheetApp {
             arrange_windows: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
+            touch: crate::touch::Touch::default(),
         }
     }
 
@@ -219,10 +220,12 @@ impl SheetApp {
         if self.backstage.is_none() || self.keytips.prefix().is_some() {
             self.ribbon_keys(&ctx);
         }
-        if self.chrome.title_bar {
+        if self.chrome.title_bar && !self.touch.on() {
             ribbon::title_bar(self, ui);
         }
-        if self.backstage.is_some() {
+        if crate::touch::paint_window(self, ui) {
+            // air/OS Mobile and other touch presentations draw their own layout.
+        } else if self.backstage.is_some() {
             // File tab: the Backstage view replaces everything below the title bar.
             backstage::show(self, ui);
         } else {

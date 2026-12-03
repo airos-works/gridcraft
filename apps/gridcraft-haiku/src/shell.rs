@@ -52,6 +52,26 @@ pub struct Shell {
     to_type: Vec<(PathBuf, Instant)>,
     /// Each workbook's last saved state (its uid, path and saved copy), to notice a save.
     last_saved: Vec<(u64, Option<String>, usize)>,
+    /// A scroll gesture's end held back for the pass after the next (its modifiers), and the
+    /// one for the next pass ([`Shell::gesture`]).
+    wheel_end: Option<Modifiers>,
+    wheel_end_next: Option<Modifiers>,
+}
+
+/// A scroll gesture's phases, in a [`kind::WHEEL`] event's `clicks`.
+mod gesture {
+    pub const BEGAN: i32 = 1;
+    pub const ENDED: i32 = 3;
+}
+
+fn gesture_end(modifiers: Modifiers) -> Event {
+    Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::Vec2::ZERO,
+        phase: egui::TouchPhase::End,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers,
+    }
 }
 
 /// egui's cursor as one of Haiku's `BCursorID`s.
@@ -182,7 +202,23 @@ impl Shell {
             title: String::new(),
             to_type: Vec::new(),
             last_saved: Vec::new(),
+            wheel_end: None,
+            wheel_end_next: None,
         })
+    }
+
+    /// The host's touch presentation (air/OS Mobile) for the interface: action sheets and
+    /// toasts, and the touch target and skin.
+    pub fn connect_touch(&mut self) {
+        self.app.touch.set_host(gridcraft_ui_egui::touch::TouchHost { action_sheet: Box::new(host::action_sheet), toast: Box::new(host::toast) });
+        self.touch_metrics();
+    }
+
+    /// Mobile Kit's touch target in egui's points, and its skin.
+    fn touch_metrics(&mut self) {
+        let (target, skin) = host::mobile_metrics();
+        self.app.touch.set_target(target / self.ui_scale.max(0.1));
+        self.app.touch.set_skin(skin);
     }
 
     /// Runs until the app quits.
@@ -320,14 +356,23 @@ impl Shell {
             kind::POINTER_GONE => self.events.push(Event::PointerGone),
             kind::WHEEL => {
                 self.set_modifiers(ev.modifiers);
-                self.events.push(Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: vec2(-ev.dx, -ev.dy),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Wheel,
-                    modifiers: self.modifiers,
-                });
+                if ev.repeat == host::wheel::STEPS {
+                    self.events.push(Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(-ev.dx, -ev.dy),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: self.modifiers,
+                    });
+                } else {
+                    self.gesture(&ev);
+                }
             }
+            kind::MOBILE_VIEW => {
+                self.touch_metrics();
+                self.app.touch.set_on(ev.x != 0.0);
+            }
+            kind::SHEET_ANSWER => self.app.touch.answer(u32::try_from(ev.id).unwrap_or(0), ev.x as i32),
             kind::KEY_DOWN | kind::KEY_UP => self.key(ev.kind == kind::KEY_DOWN, ev.key, ev.raw_char, ev.modifiers, &text),
             kind::MODIFIERS => self.set_modifiers(host::modifiers()),
             kind::FOCUS => {
@@ -351,12 +396,46 @@ impl Shell {
             // The screens changed (or the system colours): their density and refresh rate.
             kind::COLORS => {
                 self.check_density();
+                self.touch_metrics();
                 self.min_interval = frame_interval();
             }
             // The next frame picks up the new size, position or state.
             kind::RESIZED | kind::MOVED | kind::MINIMIZED => {}
             // A panel's answer after its caller stopped waiting has nobody to go to.
             _ => {}
+        }
+    }
+
+    /// A scroll gesture (a touchpad, or a finger on air/OS Mobile): its distance follows the
+    /// fingers, in points, with egui's phases; a wheel's steps are lines.
+    fn gesture(&mut self, ev: &RawEvent) {
+        use egui::{MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let modifiers = self.modifiers;
+        let event = |delta, phase| Event::MouseWheel { unit: MouseWheelUnit::Point, delta, phase, source: MouseWheelSource::Trackpad, modifiers };
+        let scale = match ev.repeat {
+            host::wheel::PIXELS => self.dev / self.ppp,
+            host::wheel::PRECISE => self.ctx.options(|o| o.input_options.line_scroll_speed),
+            _ => return,
+        };
+        let delta = vec2(-ev.dx, -ev.dy) * scale;
+        let delta = if delta.is_finite() { delta } else { egui::Vec2::ZERO };
+        match ev.clicks {
+            gesture::BEGAN => self.events.push(event(egui::Vec2::ZERO, TouchPhase::Start)),
+            gesture::ENDED => {
+                // egui drops a gesture's unapplied deltas at its end: one that ends in the same
+                // pass as its last movement ends in the next.
+                let moved = self.events.iter().any(|e| matches!(e, Event::MouseWheel { source: MouseWheelSource::Trackpad, phase: TouchPhase::Move, .. }));
+                if moved {
+                    self.wheel_end = Some(modifiers);
+                } else {
+                    self.events.push(gesture_end(modifiers));
+                }
+                return;
+            }
+            _ => {}
+        }
+        if delta != egui::Vec2::ZERO {
+            self.events.push(event(delta, TouchPhase::Move));
         }
     }
 
@@ -433,6 +512,11 @@ impl Shell {
             return;
         }
         let close = std::mem::take(&mut self.close_requested);
+        // A scroll gesture that ended in the last pass's events ends in this one.
+        if let Some(modifiers) = self.wheel_end_next.take() {
+            self.events.insert(0, gesture_end(modifiers));
+        }
+        self.wheel_end_next = self.wheel_end.take();
         // Once a frame: each call locks the window.
         let window = host::window_info();
         let raw = egui::RawInput {
@@ -458,6 +542,8 @@ impl Shell {
         });
 
         self.type_saved_files();
+        // air/OS Mobile's keyboard comes up while a field is being typed in.
+        host::text_wanted(self.app.touch_keyboard(out.platform_output.ime.is_some()));
 
         // The system side of egui's output.
         host::set_cursor(cursor_id(out.platform_output.cursor_icon));

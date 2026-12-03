@@ -54,6 +54,20 @@ pub mod kind {
     pub const MOVED: i32 = 16;
     pub const MINIMIZED: i32 = 17;
     pub const COLORS: i32 = 18;
+    /// air/OS Mobile's presentation came (x 1) or went (x 0).
+    pub const MOBILE_VIEW: i32 = 20;
+    /// An action sheet's choice: id the sheet, x the index.
+    pub const SHEET_ANSWER: i32 = 21;
+}
+
+/// A [`kind::WHEEL`] event's `repeat`: how its deltas count.
+pub mod wheel {
+    /// Whole steps of a wheel.
+    pub const STEPS: i32 = 0;
+    /// A gesture's unrounded steps.
+    pub const PRECISE: i32 = 1;
+    /// A gesture's pixels (a finger on air/OS Mobile).
+    pub const PIXELS: i32 = 2;
 }
 
 unsafe extern "C" {
@@ -88,6 +102,10 @@ unsafe extern "C" {
     fn gc_host_alert(title: *const c_char, text: *const c_char);
     fn gc_host_type_file(path: *const c_char) -> i32;
     fn gc_host_claim_types(signature: *const c_char, types: *const c_char) -> i32;
+    fn gc_host_text_wanted(wanted: i32);
+    fn gc_host_mobile_metrics(target: *mut f32, colors: *mut u8, count: i32) -> i32;
+    fn gc_host_action_sheet(id: i32, title: *const c_char, items: *const c_char, destructive: i32);
+    fn gc_host_toast(text: *const c_char);
 }
 
 /// Text for C: interior NULs (never in what we pass) are dropped rather than failing.
@@ -472,4 +490,40 @@ pub fn alert(title: &str, text: &str) {
     let (t, x) = (c(title), c(text));
     // SAFETY: valid C strings; the alert copies them.
     unsafe { gc_host_alert(t.as_ptr(), x.as_ptr()) }
+}
+
+/// Whether the interface has a field being typed in: air/OS Mobile's keyboard follows it.
+pub fn text_wanted(wanted: bool) {
+    // SAFETY: a plain call; the host posts it to the window.
+    unsafe { gc_host_text_wanted(i32::from(wanted)) }
+}
+
+/// Mobile Kit's touch target (layout pixels) and the current skin's material colours, for the
+/// touch layout.
+pub fn mobile_metrics() -> (f32, gridcraft_ui_egui::touch::Skin) {
+    const N: usize = gridcraft_ui_egui::touch::Skin::COLORS;
+    let mut target = 0f32;
+    let mut colors = [0u8; N * 4];
+    // SAFETY: a writable float and N × 4 writable bytes.
+    let dark = unsafe { gc_host_mobile_metrics(&mut target, colors.as_mut_ptr(), N as i32) } != 0;
+    let quads: Vec<[u8; 4]> = colors.as_chunks::<4>().0.to_vec();
+    let skin = gridcraft_ui_egui::touch::Skin::from_rgba(&quads, dark).unwrap_or_default();
+    (target, skin)
+}
+
+/// Shows a Mobile Kit action sheet over the window; the tapped choice comes back as a
+/// [`kind::SHEET_ANSWER`] event.
+pub fn action_sheet(id: u32, title: &str, items: &[String], destructive: Option<usize>) {
+    let lines: Vec<String> = items.iter().map(|i| i.replace(['\n', '\r'], " ")).collect();
+    let (t, l) = (c(title), c(&lines.join("\n")));
+    let d = destructive.and_then(|d| i32::try_from(d).ok()).unwrap_or(-1);
+    // SAFETY: valid C strings; the host copies them.
+    unsafe { gc_host_action_sheet(i32::try_from(id).unwrap_or(i32::MAX), t.as_ptr(), l.as_ptr(), d) }
+}
+
+/// A Mobile Kit toast over the window.
+pub fn toast(text: &str) {
+    let t = c(text);
+    // SAFETY: a valid C string; the toast copies it.
+    unsafe { gc_host_toast(t.as_ptr()) }
 }
