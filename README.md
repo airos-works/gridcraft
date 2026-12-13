@@ -60,12 +60,12 @@
 <!-- airos-ci:latest-builds:start -->
 ## Latest builds
 
-Built automatically by air/OS CI from commit `1a0b997` on 2026-12-13 ([all files](https://github.com/airos-works/gridcraft/releases/tag/latest)).
+Built automatically by air/OS CI from commit `5276504` on 2026-12-13 ([all files](https://github.com/airos-works/gridcraft/releases/tag/latest)).
 
 | Architecture | Package |
 |---|---|
-| arm64 | [gridcraft-0.16.0.airos1-8-arm64.hpkg](https://github.com/airos-works/gridcraft/releases/download/latest/gridcraft-0.16.0.airos1-8-arm64.hpkg) |
-| x86_64 | [gridcraft-0.16.0.airos1-8-x86_64.hpkg](https://github.com/airos-works/gridcraft/releases/download/latest/gridcraft-0.16.0.airos1-8-x86_64.hpkg) |
+| arm64 | [gridcraft-0.16.0.airos1-11-arm64.hpkg](https://github.com/airos-works/gridcraft/releases/download/latest/gridcraft-0.16.0.airos1-11-arm64.hpkg) |
+| x86_64 | [gridcraft-0.16.0.airos1-11-x86_64.hpkg](https://github.com/airos-works/gridcraft/releases/download/latest/gridcraft-0.16.0.airos1-11-x86_64.hpkg) |
 
 Install with `pkgman install <file>`, or copy the file into `/boot/system/packages`. Haiku SDK: x86_64 hrev60207-3577-g637ce93141, arm64 hrev60207-3577-g637ce93141.
 <!-- airos-ci:latest-builds:end -->
