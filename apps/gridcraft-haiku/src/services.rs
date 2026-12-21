@@ -130,7 +130,7 @@ pub fn set_title(title: &str) {
 fn discover_printers() -> Receiver<Vec<printing::Printer>> {
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new().name("print discovery".into()).spawn(move || {
-        let printers = print::printers().into_iter().map(|p| printing::Printer { name: p.name, label: String::new(), default: p.default });
+        let printers = print::printers().into_iter().map(|p| printing::Printer::new(p.name).is_default(p.default));
         let _ = tx.send(printers.collect());
     });
     if let Err(e) = spawned {
@@ -150,11 +150,14 @@ fn submit_print(pdf: Vec<u8>, settings: printing::Settings) -> Receiver<Result<S
     let options = print::Options {
         title: if title.is_empty() { "GridCraft".to_owned() } else { title.to_owned() },
         copies: settings.copies.clamp(1, 999),
-        collate: true,
-        duplex: settings.duplex.map(|d| match d {
-            printing::Duplex::Off => print::Duplex::Off,
-            printing::Duplex::LongEdge => print::Duplex::LongEdge,
-            printing::Duplex::ShortEdge => print::Duplex::ShortEdge,
+        collate: settings.collate,
+        duplex: settings.duplex.and_then(|d| {
+            Some(match d {
+                printing::Duplex::Off => print::Duplex::Off,
+                printing::Duplex::LongEdge => print::Duplex::LongEdge,
+                printing::Duplex::ShortEdge => print::Duplex::ShortEdge,
+                _ => return None,
+            })
         }),
         grayscale: settings.grayscale,
         // libprint's PostScript and PCL drivers start in monochrome: a workbook prints in colour
@@ -168,10 +171,14 @@ fn submit_print(pdf: Vec<u8>, settings: printing::Settings) -> Receiver<Result<S
     let store = print::Store::new(crate::config_dir().map(|d| d.join("printers")));
     let spawned = std::thread::Builder::new().name("print".into()).spawn(move || {
         let started = std::time::Instant::now();
-        let result = print::print_pdf(Some(&settings.printer), pdf, &options, &store).map_err(|e| e.to_string());
+        let printer = match &settings.destination {
+            printing::Destination::Printer(name) => Some(name.as_str()),
+            _ => None,
+        };
+        let result = print::print_pdf(printer, pdf, &options, &store).map_err(|e| e.to_string());
         match &result {
-            Ok(receipt) => log::info!("printed on {} in {:.1} s: {receipt}", settings.printer, started.elapsed().as_secs_f32()),
-            Err(e) => log::warn!("printing on {}: {e}", settings.printer),
+            Ok(receipt) => log::info!("printed on {} in {:.1} s: {receipt}", printer.unwrap_or("default printer"), started.elapsed().as_secs_f32()),
+            Err(e) => log::warn!("printing on {}: {e}", printer.unwrap_or("default printer")),
         }
         let _ = tx.send(result);
     });

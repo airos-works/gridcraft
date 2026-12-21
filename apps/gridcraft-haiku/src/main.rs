@@ -23,11 +23,10 @@ mod raster;
 #[cfg(target_os = "haiku")]
 #[path = "../../gridcraft/src"]
 mod desktop {
-    pub mod control_server;
     pub mod logging;
 }
 #[cfg(target_os = "haiku")]
-use desktop::{control_server, logging};
+use desktop::logging;
 #[cfg(target_os = "haiku")]
 mod gpu;
 #[cfg(target_os = "haiku")]
@@ -82,7 +81,7 @@ mod haiku {
     use gridcraft_ui_egui::SheetApp;
     use serde_json::json;
 
-    use crate::{control_server, host, logging, services, shell};
+    use crate::{host, logging, services, shell};
 
     const USAGE: &str = "\
 GridCraft — the GridCraft spreadsheet for air/OS
@@ -95,7 +94,9 @@ OPTIONS:
   --control PORT      start the localhost control server on PORT, for agents and scripts
                       (or set GRIDCRAFT_CONTROL_PORT); see docs/control-protocol.md
   --control-token T   the token clients must send first (or GRIDCRAFT_CONTROL_TOKEN); without
-                      one a random token is written to ~/.cache/gridcraft
+                      one the settings folder supplies the agent token
+  --automation-read-root DIR    restrict control reads to DIR
+  --automation-write-root DIR   restrict control writes to DIR
   --version           print the version
   -h, --help          print this help
 ";
@@ -170,7 +171,59 @@ OPTIONS:
         option_env!("GRIDCRAFT_BUILD_SHA").map(|s| s.get(..8).unwrap_or(s)).unwrap_or("dev")
     }
 
+    fn agents_for(ctx: &egui::Context, settings: bool) -> gridcraft_ui_egui::agents::Agents {
+        use gridcraft_mcp::agents::{LAUNCHER_APP_ID, read_settings, write_settings};
+        let dir = config_dir().filter(|_| settings);
+        if let Some(dir) = &dir {
+            craft_control::agents::remove_stale_connection(dir);
+        }
+        let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        });
+        let save_dir = dir.clone();
+        let save: gridcraft_ui_egui::agents::SaveFn = Box::new(move |s| match &save_dir {
+            Some(d) => write_settings(d, s).map_err(|e| format!("couldn't save the agent settings in {}: {e}", d.display())),
+            None => Err("this run keeps no settings (GRIDCRAFT_NO_PREFS)".into()),
+        });
+        let saved = dir.as_deref().map(read_settings).unwrap_or_default();
+        let version = format!("GridCraft {}", env!("CARGO_PKG_VERSION"));
+        gridcraft_ui_egui::agents::Agents::new(dir, version, switch, saved, save)
+    }
+
+    /// The `--control` server bound before the window opens.
+    struct LaunchControl {
+        listener: std::net::TcpListener,
+        token: String,
+        /// The roots the launch named, if any (otherwise the agent folders apply).
+        folders: Option<craft_control::agents::AgentFolders>,
+    }
+
+    /// Binds `127.0.0.1:port` for `--control` with its token: the one given (64 hex characters),
+    /// otherwise the one in `agent-control.token` in the settings folder (created when missing), which
+    /// `gridcraft-cli send` reads.
+    fn bind_control(port: u16, token: Option<&str>, args: &Args) -> Result<LaunchControl, String> {
+        use craft_automation::security::server_token;
+        let token = match token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => server_token(Some(t), None).map_err(|e| format!("the control token: {e}"))?,
+            None => {
+                let dir = config_dir().ok_or("no settings folder for the control token; set GRIDCRAFT_CONTROL_TOKEN (64 hex characters)")?;
+                server_token(None, Some(&dir.join(craft_control::agents::TOKEN_FILE))).map_err(|e| format!("the control token: {e}"))?
+            }
+        };
+        let folders = (args.read_root.is_some() || args.write_root.is_some()).then(|| {
+            let mut f = craft_control::agents::AgentFolders::default();
+            f.read = args.read_root.as_deref().map(std::path::PathBuf::from);
+            f.write = args.write_root.as_deref().map(std::path::PathBuf::from);
+            f
+        });
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("couldn't listen on 127.0.0.1:{port}: {e}"))?;
+        Ok(LaunchControl { listener, token, folders })
+    }
+
     struct Args {
+        read_root: Option<String>,
+        write_root: Option<String>,
         sample: Option<String>,
         control: Option<u16>,
         control_token: Option<String>,
@@ -179,6 +232,8 @@ OPTIONS:
 
     fn args() -> Args {
         let mut a = Args {
+            read_root: None,
+            write_root: None,
             sample: None,
             control: std::env::var("GRIDCRAFT_CONTROL_PORT").ok().and_then(|p| p.parse().ok()),
             control_token: std::env::var("GRIDCRAFT_CONTROL_TOKEN").ok(),
@@ -187,6 +242,8 @@ OPTIONS:
         let mut it = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).peekable();
         while let Some(arg) = it.next() {
             match arg.as_str() {
+                "--automation-read-root" => a.read_root = it.next(),
+                "--automation-write-root" => a.write_root = it.next(),
                 "--sample" => a.sample = Some(it.next_if(|n| !n.starts_with('-')).unwrap_or_else(|| "sales".into())),
                 "--control" => match it.next().and_then(|p| p.parse::<std::num::NonZeroU16>().ok()) {
                     Some(p) => a.control = Some(p.get()),
@@ -217,6 +274,10 @@ OPTIONS:
     fn interface(args: Args, scale: f32) {
         let ctx = egui::Context::default();
         ctx.set_embed_viewports(true);
+        if let Err(e) = gridcraft_ui_egui::framework::install(&ctx) {
+            host::alert("GridCraft", &e);
+            return;
+        }
         let mut session = Session::new();
         if let Some(s) = &args.sample
             && let Err(e) = session.execute("file.new", json!({"sample": s}))
@@ -232,9 +293,17 @@ OPTIONS:
         load_prefs(&mut app);
         SheetApp::setup_context_for_language(&ctx, app.ui.dark, app.ui.language);
         if let Some(port) = args.control {
-            match control_server::start(port, args.control_token.clone(), ctx.clone()) {
-                Ok(rx) => app.control_rx = Some(rx),
-                Err(e) => log::error!("control channel on port {port}: {e}"),
+            let launch = bind_control(port, args.control_token.as_deref(), &args).and_then(|control| {
+                let window = craft_ui::runtime::windows::WindowHost::of(&ctx);
+                let (requests, server) = craft_automation::server::serve(control.listener, control.token, window).map_err(|e| e.to_string())?;
+                Ok(agents_for(&ctx, prefs_enabled()).launched_with_control(server, requests, control.folders))
+            });
+            match launch {
+                Ok(agents) => app.agents = Some(agents),
+                Err(e) => {
+                    host::alert("GridCraft", &format!("Control channel on port {port}: {e}"));
+                    return;
+                }
             }
         }
         // Files named on the command line open as File › Open opens them; Tracker's arrive as

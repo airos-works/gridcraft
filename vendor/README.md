@@ -8,3 +8,5 @@ add `target_os = "haiku"` alongside FreeBSD in the platform dependency and backe
 (`Cargo.toml`, `Cargo.toml.orig`, `build.rs`), so their existing Vulkan backend builds for the
 air/OS host's GPU renderer (`apps/gridcraft-haiku/src/gpu.rs`). Other platforms build the same
 code as before. Remove the copies once wgpu supports Haiku upstream.
+
+The font store uses upstream cap-primitives 4.0.3. Its Haiku port uses the directory-relative metadata fallback for directory entry types, handles the platform's signed inode and link counts, and omits the unavailable O_PATH and O_RSYNC flags.
