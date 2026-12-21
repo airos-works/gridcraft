@@ -492,7 +492,10 @@ impl Shell {
     /// about unsaved workbooks first (the app cancels the close and closes the window itself once
     /// they are answered) and waits for a print job being handed over.
     fn logic(&mut self, ctx: &egui::Context) {
-        self.app.logic(ctx);
+        self.app.with_agent_input(|app| {
+            app.logic(ctx);
+            app.close_path(ctx);
+        });
         if ctx.input(|i| i.viewport().close_requested()) && self.app.printing.busy() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
@@ -533,12 +536,13 @@ impl Shell {
         };
         let mut raw = raw;
         self.app.raw_input_hook(&self.ctx, &mut raw);
+        self.app.before_input(&self.ctx);
         let ctx = self.ctx.clone();
         let t0 = Instant::now();
         let mut out = ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx().clone();
             self.logic(&ctx);
-            self.app.ui(ui);
+            self.app.with_agent_input(|app| app.ui(ui));
         });
 
         self.type_saved_files();

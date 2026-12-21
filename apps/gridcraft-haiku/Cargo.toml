@@ -36,7 +36,9 @@ image = { workspace = true }
 # The desktop app's control server (`apps/gridcraft/src/control_server.rs`): its token check, the
 # token's random bits, and the log file's timestamps (`logging.rs`).
 gridcraft-mcp = { workspace = true }
-getrandom = "0.4"
+craft-control = { workspace = true, features = ["agents"] }
+craft-automation = { workspace = true, features = ["agents", "ui"] }
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436" }
 # File › Print: the print-ready PDF's pages rasterised for the Be print kit (`src/print.rs`, as
 # in the other Craft hosts).
 hayro = "0.7.1"
